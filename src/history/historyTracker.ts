@@ -22,6 +22,34 @@ import { Mode } from '../mode/mode';
 import { VimError } from '../error';
 import { Logger } from '../util/logger';
 import { earlierOf } from '../common/motion/position';
+import { MarkHistory } from './historyFile';
+import { ExtensionContext } from 'vscode';
+
+interface ISerializedGlobalMark {
+  name: string;
+  position: { line: number; character: number };
+  isUppercaseMark: true;
+  document: { uri: { path: string } };
+}
+
+interface ISerializedLocalMark {
+  name: string;
+  position: { line: number; character: number };
+  isUppercaseMark: false;
+  document?: { uri: { path: string } };
+}
+
+type ISerializedMark = ISerializedGlobalMark | ISerializedLocalMark;
+
+interface ILocalMarkWithPath extends ILocalMark {
+  documentPath?: string;
+}
+
+interface IPendingGlobalMark {
+  name: string;
+  position: Position;
+  filePath: string;
+}
 
 const diffEngine = new DiffMatchPatch.diff_match_patch();
 diffEngine.Diff_Timeout = 1; // 1 second
@@ -115,7 +143,7 @@ export type IMark = ILocalMark | IGlobalMark;
 /**
  * An undo's worth of changes; generally corresponds to a single action.
  */
-class HistoryStep {
+export class HistoryStep {
   /**
    * The insertions and deletions that occured in this history step.
    */
@@ -153,6 +181,119 @@ class HistoryStep {
    * "global" marks which operate across files. (when IMark.name is uppercase)
    */
   static globalMarks: IGlobalMark[] = [];
+
+  /**
+   * Global marks that couldn't be loaded because their files weren't open
+   */
+  static pendingGlobalMarks: IPendingGlobalMark[] = [];
+
+  /**
+   * all the local marks which were restored from the history file
+   */
+  static historyLocalMarks: IMark[] = [];
+
+  public static markHistory: MarkHistory;
+  public static async loadHistory(context: ExtensionContext): Promise<void> {
+    HistoryStep.markHistory = new MarkHistory(context);
+    await HistoryStep.markHistory.load();
+
+    const markPromises = HistoryStep.markHistory.get().map(async (row) => {
+      try {
+        const parsedMark = JSON.parse(row) as ISerializedMark;
+        const position = new Position(parsedMark.position.line, parsedMark.position.character);
+
+        if (parsedMark.isUppercaseMark) {
+          // For global marks, we need to restore the document reference
+          try {
+            const document = await vscode.workspace.openTextDocument(
+              vscode.Uri.file(parsedMark.document.uri.path),
+            );
+            const globalMark: IGlobalMark = {
+              name: parsedMark.name,
+              position,
+              isUppercaseMark: true,
+              document,
+            };
+            HistoryStep.globalMarks.push(globalMark);
+          } catch (error) {
+            // If document cannot be opened, skip this mark
+            Logger.warn(`Failed to restore global mark '${parsedMark.name}': ${error}`);
+          }
+        } else {
+          // For local marks, we store them with document info for later filtering
+          const localMark: ILocalMarkWithPath = {
+            name: parsedMark.name,
+            position,
+            isUppercaseMark: false,
+            documentPath: parsedMark.document?.uri?.path,
+          };
+          HistoryStep.historyLocalMarks.push(localMark);
+        }
+      } catch (error) {
+        Logger.warn(`Failed to parse mark from history: ${error}`);
+      }
+    });
+
+    await Promise.all(markPromises);
+  }
+
+  /**
+   * Try to restore pending global marks when a document is opened
+   */
+  public static tryRestorePendingGlobalMarks(document: vscode.TextDocument): void {
+    const documentPath = document.uri.path;
+    const pendingMarksForThisFile = HistoryStep.pendingGlobalMarks.filter(
+      (mark) => mark.filePath === documentPath,
+    );
+
+    for (const pendingMark of pendingMarksForThisFile) {
+      const globalMark: IGlobalMark = {
+        name: pendingMark.name,
+        position: pendingMark.position,
+        isUppercaseMark: true,
+        document,
+      };
+      HistoryStep.globalMarks.push(globalMark);
+      Logger.debug(`Restored pending global mark '${pendingMark.name}' for ${documentPath}`);
+    }
+
+    // Remove the restored marks from pending list
+    HistoryStep.pendingGlobalMarks = HistoryStep.pendingGlobalMarks.filter(
+      (mark) => mark.filePath !== documentPath,
+    );
+  }
+
+  /**
+   * Move global marks back to pending list when a document is closed
+   */
+  public static moveToPendingGlobalMarks(document: vscode.TextDocument): void {
+    const documentPath = document.uri.path;
+    const globalMarksForThisFile = HistoryStep.globalMarks.filter(
+      (mark) => mark.document.uri.path === documentPath,
+    );
+
+    for (const globalMark of globalMarksForThisFile) {
+      // Check if this mark is already in pending list to avoid duplicates
+      const existingPending = HistoryStep.pendingGlobalMarks.find(
+        (pending) => pending.name === globalMark.name && pending.filePath === documentPath,
+      );
+
+      if (!existingPending) {
+        const pendingMark: IPendingGlobalMark = {
+          name: globalMark.name,
+          position: globalMark.position,
+          filePath: documentPath,
+        };
+        HistoryStep.pendingGlobalMarks.push(pendingMark);
+        Logger.debug(`Moved global mark '${globalMark.name}' to pending for ${documentPath}`);
+      }
+    }
+
+    // Remove the marks from global marks list
+    HistoryStep.globalMarks = HistoryStep.globalMarks.filter(
+      (mark) => mark.document.uri.path !== documentPath,
+    );
+  }
 
   constructor(init: { marks: IMark[]; changes?: DocumentChange[]; cameFromU?: boolean }) {
     this.changes = init.changes ?? [];
@@ -237,7 +378,11 @@ class UndoStack {
   private currentStepIndex = -1;
 
   // The marks as they existed before the first HistoryStep
-  private initialMarks: IMark[] = [];
+  private initialMarks: IMark[];
+
+  constructor(initialMarks: IMark[]) {
+    this.initialMarks = initialMarks;
+  }
 
   public getHistoryStepAtIndex(idx: number): HistoryStep | undefined {
     return this.historySteps[idx];
@@ -409,7 +554,18 @@ export class HistoryTracker {
 
   constructor(vimState: VimState) {
     this.vimState = vimState;
-    this.undoStack = new UndoStack();
+
+    // get all the local marks which belong to this document and set these as the initial marks
+    const initialMarks = HistoryStep.historyLocalMarks.filter((mark) => {
+      if (mark.isUppercaseMark) {
+        return false;
+      }
+      // Check if this local mark belongs to the current document
+      const markWithPath = mark as ILocalMarkWithPath;
+      return markWithPath.documentPath === vimState.document.uri.path;
+    });
+    this.undoStack = new UndoStack(initialMarks);
+
     this.changeList = new ChangeList();
     this.previousDocumentState = {
       text: this.getDocumentText(),
@@ -586,21 +742,24 @@ export class HistoryTracker {
             name: markName,
             isUppercaseMark,
           };
-      this.putMarkInList(newMark);
+      this.putMarkInList(newMark, document);
     }
   }
 
   /**
    * Puts the mark into either the global or local marks array depending on mark.isUppercaseMark.
    */
-  private putMarkInList(mark: IMark): void {
+  private putMarkInList(mark: IMark, document: vscode.TextDocument): void {
     const marks = this.getMarkList(mark.isUppercaseMark);
     const previousIndex = marks.findIndex((existingMark) => existingMark.name === mark.name);
     if (previousIndex !== -1) {
       marks[previousIndex] = mark;
+      HistoryStep.markHistory.removeMark(mark, document);
     } else {
       marks.push(mark);
     }
+
+    HistoryStep.markHistory.addMark(mark, document);
   }
 
   /**
@@ -637,7 +796,32 @@ export class HistoryTracker {
     }
 
     const marks = this.getMarkList(name.toUpperCase() === name);
-    return marks.find((mark) => mark.name === name);
+    const foundMark = marks.find((mark) => mark.name === name);
+
+    // If it's an uppercase mark and not found in loaded marks, check pending marks
+    if (!foundMark && name.toUpperCase() === name) {
+      const pendingMark = HistoryStep.pendingGlobalMarks.find((mark) => mark.name === name);
+      if (pendingMark) {
+        // Try to open the document and restore the mark
+        try {
+          vscode.workspace
+            .openTextDocument(vscode.Uri.file(pendingMark.filePath))
+            .then((document) => {
+              HistoryStep.tryRestorePendingGlobalMarks(document);
+            });
+        } catch (error) {
+          Logger.warn(`Failed to open document for pending mark '${name}': ${error}`);
+        }
+        // Return the pending mark as a temporary mark
+        return {
+          name: pendingMark.name,
+          position: pendingMark.position,
+          isUppercaseMark: false, // Temporary mark, not a real global mark yet
+        };
+      }
+    }
+
+    return foundMark;
   }
 
   /**

@@ -17,6 +17,7 @@ import { Logger } from './src/util/logger';
 import { SpecialKeys } from './src/util/specialKeys';
 import { VSCodeContext } from './src/util/vscodeContext';
 import { exCommandParser } from './src/vimscript/exCommandParser';
+import { HistoryStep } from './src/history/historyTracker';
 
 let extensionContext: vscode.ExtensionContext;
 let previousActiveEditorUri: vscode.Uri | undefined;
@@ -41,6 +42,9 @@ export async function getAndUpdateModeHandler(
   }
 
   curHandler.vimState.editor = activeTextEditor;
+
+  // Try to restore pending global marks when a document is opened
+  HistoryStep.tryRestorePendingGlobalMarks(activeTextEditor.document);
 
   if (
     forceSyncAndUpdate ||
@@ -108,7 +112,11 @@ export async function activate(context: vscode.ExtensionContext, handleLocal: bo
 
   // Load state
   Register.loadFromDisk(handleLocal);
-  await Promise.all([ExCommandLine.loadHistory(context), SearchCommandLine.loadHistory(context)]);
+  await Promise.all([
+    ExCommandLine.loadHistory(context),
+    SearchCommandLine.loadHistory(context),
+    HistoryStep.loadHistory(context),
+  ]);
 
   const document = vscode.window.activeTextEditor?.document;
   if (document) {
@@ -185,6 +193,9 @@ export async function activate(context: vscode.ExtensionContext, handleLocal: bo
     vscode.workspace.onDidCloseTextDocument,
     async (closedDocument) => {
       Logger.info(`${closedDocument.fileName} closed`);
+
+      // Move global marks back to pending list when document is closed
+      HistoryStep.moveToPendingGlobalMarks(closedDocument);
 
       // Delete modehandler once all tabs of this document have been closed
       for (const [uri, modeHandler] of ModeHandlerMap.entries()) {
